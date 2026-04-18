@@ -1679,6 +1679,396 @@ class APIServerAdapter(BasePlatformAdapter):
         })
 
     # ------------------------------------------------------------------
+    # Writing API endpoints
+    # ------------------------------------------------------------------
+
+    def __init__(self, config: PlatformConfig):
+        super().__init__(config, Platform.API_SERVER)
+        extra = config.extra or {}
+        self._host: str = extra.get("host", os.getenv("API_SERVER_HOST", DEFAULT_HOST))
+        self._port: int = int(extra.get("port", os.getenv("API_SERVER_PORT", str(DEFAULT_PORT))))
+        self._api_key: str = extra.get("key", os.getenv("API_SERVER_KEY", ""))
+        self._cors_origins: tuple[str, ...] = self._parse_cors_origins(
+            extra.get("cors_origins", os.getenv("API_SERVER_CORS_ORIGINS", "")),
+        )
+        self._model_name: str = self._resolve_model_name(
+            extra.get("model_name", os.getenv("API_SERVER_MODEL_NAME", "")),
+        )
+        self._app: Optional["web.Application"] = None
+        self._runner: Optional["web.AppRunner"] = None
+        self._site: Optional["web.TCPSite"] = None
+        self._response_store = ResponseStore()
+        # Active run streams: run_id -> asyncio.Queue of SSE event dicts
+        self._run_streams: Dict[str, "asyncio.Queue[Optional[Dict]]"] = {}
+        # Creation timestamps for orphaned-run TTL sweep
+        self._run_streams_created: Dict[str, float] = {}
+        self._session_db: Optional[Any] = None  # Lazy-init SessionDB for session continuity
+        # In-memory storage for writing data (will be replaced with persistent storage)
+        self._novels = {
+            "1": {
+                "id": "1",
+                "title": "我的长篇小说",
+                "chapters": [
+                    {"id": "1", "title": "第一章 开始", "content": "这是第一章的内容...", "wordCount": 1200},
+                    {"id": "2", "title": "第二章 发展", "content": "这是第二章的内容...", "wordCount": 1500},
+                    {"id": "3", "title": "第三章 高潮", "content": "这是第三章的内容...", "wordCount": 2000},
+                ],
+                "outline": "小说大纲...",
+                "plan": {
+                    "totalWords": 1000000,
+                    "currentWords": 4700,
+                    "dailyTarget": 5000,
+                    "deadline": "2026-12-31",
+                    "progress": 0.47,
+                },
+                "createdAt": "2026-04-18T00:00:00Z",
+                "updatedAt": "2026-04-18T00:00:00Z",
+            }
+        }
+
+    async def _handle_get_novels(self, request: "web.Request") -> "web.Response":
+        """GET /v1/writing/novels — get list of novels."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        novels = list(self._novels.values())
+        return web.json_response({
+            "object": "list",
+            "data": novels,
+            "total": len(novels),
+        })
+
+    async def _handle_get_novel(self, request: "web.Request") -> "web.Response":
+        """GET /v1/writing/novels/{id} — get novel details."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        novel_id = request.match_info["id"]
+        novel = self._novels.get(novel_id)
+        if not novel:
+            return web.json_response(_openai_error(f"Novel not found: {novel_id}"), status=404)
+
+        return web.json_response(novel)
+
+    async def _handle_create_novel(self, request: "web.Request") -> "web.Response":
+        """POST /v1/writing/novels — create a new novel."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, Exception):
+            return web.json_response(_openai_error("Invalid JSON in request body"), status=400)
+
+        title = body.get("title", "")
+        if not title:
+            return web.json_response(_openai_error("Missing 'title' field"), status=400)
+
+        novel_id = str(uuid.uuid4())[:8]
+        novel = {
+            "id": novel_id,
+            "title": title,
+            "chapters": [],
+            "outline": "",
+            "plan": {
+                "totalWords": 1000000,
+                "currentWords": 0,
+                "dailyTarget": 5000,
+                "deadline": "2026-12-31",
+                "progress": 0,
+            },
+            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
+        self._novels[novel_id] = novel
+        return web.json_response(novel, status=201)
+
+    async def _handle_update_novel(self, request: "web.Request") -> "web.Response":
+        """PUT /v1/writing/novels/{id} — update a novel."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        novel_id = request.match_info["id"]
+        novel = self._novels.get(novel_id)
+        if not novel:
+            return web.json_response(_openai_error(f"Novel not found: {novel_id}"), status=404)
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, Exception):
+            return web.json_response(_openai_error("Invalid JSON in request body"), status=400)
+
+        if "title" in body:
+            novel["title"] = body["title"]
+        if "outline" in body:
+            novel["outline"] = body["outline"]
+        if "plan" in body:
+            novel["plan"].update(body["plan"])
+
+        novel["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._novels[novel_id] = novel
+        return web.json_response(novel)
+
+    async def _handle_delete_novel(self, request: "web.Request") -> "web.Response":
+        """DELETE /v1/writing/novels/{id} — delete a novel."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        novel_id = request.match_info["id"]
+        if novel_id not in self._novels:
+            return web.json_response(_openai_error(f"Novel not found: {novel_id}"), status=404)
+
+        del self._novels[novel_id]
+        return web.json_response({
+            "id": novel_id,
+            "object": "novel",
+            "deleted": True,
+        })
+
+    async def _handle_get_chapters(self, request: "web.Request") -> "web.Response":
+        """GET /v1/writing/novels/{id}/chapters — get chapters for a novel."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        novel_id = request.match_info["id"]
+        novel = self._novels.get(novel_id)
+        if not novel:
+            return web.json_response(_openai_error(f"Novel not found: {novel_id}"), status=404)
+
+        chapters = novel.get("chapters", [])
+        return web.json_response({
+            "object": "list",
+            "data": chapters,
+            "total": len(chapters),
+        })
+
+    async def _handle_get_chapter(self, request: "web.Request") -> "web.Response":
+        """GET /v1/writing/chapters/{id} — get chapter details."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        chapter_id = request.match_info["id"]
+        for novel in self._novels.values():
+            chapter = next((ch for ch in novel.get("chapters", []) if ch["id"] == chapter_id), None)
+            if chapter:
+                return web.json_response(chapter)
+
+        return web.json_response(_openai_error(f"Chapter not found: {chapter_id}"), status=404)
+
+    async def _handle_create_chapter(self, request: "web.Request") -> "web.Response":
+        """POST /v1/writing/novels/{id}/chapters — create a new chapter."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        novel_id = request.match_info["id"]
+        novel = self._novels.get(novel_id)
+        if not novel:
+            return web.json_response(_openai_error(f"Novel not found: {novel_id}"), status=404)
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, Exception):
+            return web.json_response(_openai_error("Invalid JSON in request body"), status=400)
+
+        title = body.get("title", "")
+        if not title:
+            return web.json_response(_openai_error("Missing 'title' field"), status=400)
+
+        chapter_id = str(uuid.uuid4())[:8]
+        chapter = {
+            "id": chapter_id,
+            "title": title,
+            "content": body.get("content", ""),
+            "wordCount": len(body.get("content", "")),
+        }
+
+        novel["chapters"].append(chapter)
+        novel["plan"]["currentWords"] = sum(ch["wordCount"] for ch in novel["chapters"])
+        novel["plan"]["progress"] = novel["plan"]["currentWords"] / novel["plan"]["totalWords"]
+        novel["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._novels[novel_id] = novel
+
+        return web.json_response(chapter, status=201)
+
+    async def _handle_update_chapter(self, request: "web.Request") -> "web.Response":
+        """PUT /v1/writing/chapters/{id} — update a chapter."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        chapter_id = request.match_info["id"]
+        chapter = None
+        novel = None
+
+        for n in self._novels.values():
+            ch = next((c for c in n.get("chapters", []) if c["id"] == chapter_id), None)
+            if ch:
+                chapter = ch
+                novel = n
+                break
+
+        if not chapter:
+            return web.json_response(_openai_error(f"Chapter not found: {chapter_id}"), status=404)
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, Exception):
+            return web.json_response(_openai_error("Invalid JSON in request body"), status=400)
+
+        if "title" in body:
+            chapter["title"] = body["title"]
+        if "content" in body:
+            chapter["content"] = body["content"]
+            chapter["wordCount"] = len(body["content"])
+
+        # Update novel stats
+        novel["plan"]["currentWords"] = sum(ch["wordCount"] for ch in novel["chapters"])
+        novel["plan"]["progress"] = novel["plan"]["currentWords"] / novel["plan"]["totalWords"]
+        novel["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._novels[novel["id"]] = novel
+
+        return web.json_response(chapter)
+
+    async def _handle_delete_chapter(self, request: "web.Request") -> "web.Response":
+        """DELETE /v1/writing/chapters/{id} — delete a chapter."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        chapter_id = request.match_info["id"]
+        novel = None
+
+        for n in self._novels.values():
+            chapter_index = next((i for i, ch in enumerate(n.get("chapters", [])) if ch["id"] == chapter_id), -1)
+            if chapter_index != -1:
+                n["chapters"].pop(chapter_index)
+                # Update novel stats
+                n["plan"]["currentWords"] = sum(ch["wordCount"] for ch in n["chapters"])
+                n["plan"]["progress"] = n["plan"]["currentWords"] / n["plan"]["totalWords"]
+                n["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ")
+                self._novels[n["id"]] = n
+                novel = n
+                break
+
+        if not novel:
+            return web.json_response(_openai_error(f"Chapter not found: {chapter_id}"), status=404)
+
+        return web.json_response({
+            "id": chapter_id,
+            "object": "chapter",
+            "deleted": True,
+        })
+
+    async def _handle_ai_continue(self, request: "web.Request") -> "web.Response":
+        """POST /v1/writing/ai/continue — continue writing content."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, Exception):
+            return web.json_response(_openai_error("Invalid JSON in request body"), status=400)
+
+        content = body.get("content", "")
+        if not content:
+            return web.json_response(_openai_error("Missing 'content' field"), status=400)
+
+        # Generate continuation using the agent
+        agent = self._create_agent()
+        prompt = f"请继续写作以下内容，保持风格一致，逻辑连贯：\n{content}"
+        result, _ = await agent.run(prompt, conversation_history=[])
+        continuation = result.get("final_response", "")
+
+        return web.json_response({
+            "continuation": continuation,
+        })
+
+    async def _handle_ai_ideas(self, request: "web.Request") -> "web.Response":
+        """POST /v1/writing/ai/ideas — generate writing ideas."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, Exception):
+            return web.json_response(_openai_error("Invalid JSON in request body"), status=400)
+
+        topic = body.get("topic", "")
+        if not topic:
+            return web.json_response(_openai_error("Missing 'topic' field"), status=400)
+
+        # Generate ideas using the agent
+        agent = self._create_agent()
+        prompt = f"请为以下主题生成写作灵感和创意：\n{topic}"
+        result, _ = await agent.run(prompt, conversation_history=[])
+        ideas = result.get("final_response", "")
+
+        return web.json_response({
+            "ideas": ideas,
+        })
+
+    async def _handle_ai_outline(self, request: "web.Request") -> "web.Response":
+        """POST /v1/writing/ai/outline — improve outline."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, Exception):
+            return web.json_response(_openai_error("Invalid JSON in request body"), status=400)
+
+        outline = body.get("outline", "")
+        if not outline:
+            return web.json_response(_openai_error("Missing 'outline' field"), status=400)
+
+        # Improve outline using the agent
+        agent = self._create_agent()
+        prompt = f"请完善以下小说大纲，使其更加详细和结构化：\n{outline}"
+        result, _ = await agent.run(prompt, conversation_history=[])
+        improved_outline = result.get("final_response", "")
+
+        return web.json_response({
+            "outline": improved_outline,
+        })
+
+    async def _handle_ai_check(self, request: "web.Request") -> "web.Response":
+        """POST /v1/writing/ai/check — check grammar and style."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, Exception):
+            return web.json_response(_openai_error("Invalid JSON in request body"), status=400)
+
+        content = body.get("content", "")
+        if not content:
+            return web.json_response(_openai_error("Missing 'content' field"), status=400)
+
+        # Check grammar and style using the agent
+        agent = self._create_agent()
+        prompt = f"请检查以下内容的语法、拼写和风格，并提供改进建议：\n{content}"
+        result, _ = await agent.run(prompt, conversation_history=[])
+        feedback = result.get("final_response", "")
+
+        return web.json_response({
+            "feedback": feedback,
+        })
+
+    # ------------------------------------------------------------------
     # Cron jobs API
     # ------------------------------------------------------------------
 
@@ -2333,6 +2723,22 @@ class APIServerAdapter(BasePlatformAdapter):
             # Structured event streaming
             self._app.router.add_post("/v1/runs", self._handle_runs)
             self._app.router.add_get("/v1/runs/{run_id}/events", self._handle_run_events)
+            # Writing API endpoints
+            self._app.router.add_get("/v1/writing/novels", self._handle_get_novels)
+            self._app.router.add_post("/v1/writing/novels", self._handle_create_novel)
+            self._app.router.add_get("/v1/writing/novels/{id}", self._handle_get_novel)
+            self._app.router.add_put("/v1/writing/novels/{id}", self._handle_update_novel)
+            self._app.router.add_delete("/v1/writing/novels/{id}", self._handle_delete_novel)
+            self._app.router.add_get("/v1/writing/novels/{id}/chapters", self._handle_get_chapters)
+            self._app.router.add_post("/v1/writing/novels/{id}/chapters", self._handle_create_chapter)
+            self._app.router.add_get("/v1/writing/chapters/{id}", self._handle_get_chapter)
+            self._app.router.add_put("/v1/writing/chapters/{id}", self._handle_update_chapter)
+            self._app.router.add_delete("/v1/writing/chapters/{id}", self._handle_delete_chapter)
+            # AI writing endpoints
+            self._app.router.add_post("/v1/writing/ai/continue", self._handle_ai_continue)
+            self._app.router.add_post("/v1/writing/ai/ideas", self._handle_ai_ideas)
+            self._app.router.add_post("/v1/writing/ai/outline", self._handle_ai_outline)
+            self._app.router.add_post("/v1/writing/ai/check", self._handle_ai_check)
             # Start background sweep to clean up orphaned (unconsumed) run streams
             sweep_task = asyncio.create_task(self._sweep_orphaned_runs())
             try:

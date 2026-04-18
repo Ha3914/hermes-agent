@@ -54,6 +54,7 @@ export const en: Translations = {
     },
     nav: {
       status: "Status",
+      writing: "Writing",
       sessions: "Sessions",
       analytics: "Analytics",
       logs: "Logs",
