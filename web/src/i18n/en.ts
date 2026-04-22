@@ -56,6 +56,7 @@ export const en: Translations = {
       status: "Status",
       sessions: "Sessions",
       analytics: "Analytics",
+      keyword: "Keyword Analysis",
       logs: "Logs",
       cron: "Cron",
       skills: "Skills",

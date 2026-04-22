@@ -1,0 +1,21 @@
+# Web Scraper Project Dependencies
+
+# Core Python libraries
+
+# Web scraping libraries
+beautifulsoup4
+selenium
+lxml
+
+# Data manipulation and analysis
+pandas
+matplotlib
+
+# Web framework
+flask
+
+# Additional dependencies for Selenium
+webdriver-manager
+
+# HTTP requests
+requests
